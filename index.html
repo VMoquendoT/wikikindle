@@ -64,6 +64,7 @@ var PAGE_CHARS = 15000;   // texto por «parte»; luego el navegador la reparte 
 var GT_URL = 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={src}&tl=es';
 var GT_BATCH = 1600;      // caracteres de texto por petición a Google (GET); van 4 en paralelo
 var MT_URL = 'https://cxserver.wikimedia.org/v2/translate/{src}/es/MinT';   // traductor de reserva
+var TR_VER = 'g1';        // versión del traductor en la caché: al cambiarla se ignoran las traducciones viejas
 // nombres de sección que los traductores aciertan mal fuera de contexto (p. ej. «Background»→«Fondo»);
 // se corrigen a mano. Solo inglés, que es lo que usa el lector para traducir.
 var SEC_GLOSSARY = {
@@ -387,7 +388,7 @@ async function translateHtml(src, frag) {
 // título y nombres de sección traducidos (una petición por artículo)
 function trNames(art) {
   if (!art.namesProm) {
-    var key = art.lang + '|' + art.revid + '|names', hit = cacheGet(key);
+    var key = TR_VER + '|' + art.lang + '|' + art.revid + '|names', hit = cacheGet(key);
     var names = [art.title].concat(art.sections.map(function (s) { return s[0]; }).filter(function (n) { return n !== 'Introducción'; }));
     art.namesProm = hit ? Promise.resolve(hit) : mt(art.lang, names).then(function (r) {
       var m = {};
@@ -405,7 +406,7 @@ function trNames(art) {
 function trPart(art, idx) {
   if (art.pages[idx].related) return Promise.resolve({html: '', failed: 0});  // se traduce aparte (etiquetas)
   if (!art.trProm[idx]) {
-    var key = art.lang + '|' + art.revid + '|' + art.img + '|' + idx, hit = cacheGet(key);
+    var key = TR_VER + '|' + art.lang + '|' + art.revid + '|' + art.img + '|' + idx, hit = cacheGet(key);
     art.trProm[idx] = hit ? Promise.resolve(hit) : translateHtml(art.lang, art.pages[idx].html).then(function (r) {
       if (r.failed) delete art.trProm[idx]; else cachePut(key, r);
       return r;
