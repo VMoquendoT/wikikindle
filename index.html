@@ -441,11 +441,21 @@ function searchForm(q) {
   return '<form id="sf"><input type="text" name="q" value="' + esc(q) + '"> <input type="submit" value="Buscar"></form>';
 }
 
+// de qué Wikipedia salen los artículos y si se traducen (para Inicio y Resultados)
+function modeNote(p) {
+  if (p.lang === 'es') return '<p class="pg"><i>Wikipedia en español: lees los artículos originales.</i></p>';
+  var de = 'Wikipedia en ' + (LANG_ES[p.lang] || p.lang);
+  return '<p class="pg"><i>' + de + (p.tr === '1' ? ': los artículos se abren traducidos al español.' : ', sin traducir.') + '</i></p>';
+}
+
+// etiqueta de idioma de la barra del lector: ES (original), EN (sin traducir) o EN→ES (traducido)
+function langTag(lang, tr) { return lang.toUpperCase() + (tr ? '→ES' : ''); }
+
 function home() {
   var p = prefs(), last = '';
   var h = getLS('wk_last', ''), t = getLS('wk_last_t', '');
   if (h && t) last = '<p style="margin-top:1em"><a class="btn" href="' + esc(h) + '">Seguir leyendo: ' + esc(t) + '</a></p>';
-  var note = (p.lang !== 'es' && p.tr === '1') ? '<p class="pg"><i>Los artículos se traducen al español.</i></p>' : '';
+  var note = modeNote(p);
   render('<h1>Wikipedia · ' + LANGS[p.lang] + '</h1>' + note + searchForm('') +
          '<p style="margin-top:1.5em"><a class="btn" href="#/aleatorio">Artículo aleatorio</a></p>' + last);
 }
@@ -461,7 +471,7 @@ async function search(term, stale) {
     var snip = new DOMParser().parseFromString(h.snippet || '', 'text/html').body.textContent;
     return '<div class="res"><a href="#/a/' + p.lang + '/' + enc(h.title) + '?p=0"><b>' + esc(h.title) + '</b></a><small>' + esc(snip) + '…</small></div>';
   }).join('');
-  render(searchForm(term) + (items ? '<h2>Resultados</h2>' + items : '<p>Sin resultados.</p>'));
+  render(searchForm(term) + modeNote(p) + (items ? '<h2>Resultados</h2>' + items : '<p>Sin resultados.</p>'));
 }
 
 async function random(stale) {
@@ -491,9 +501,9 @@ function settings(q) {
     '<p style="margin-top:1.5em"><a class="btn" href="' + esc(last || '#/') + '">' + (last ? 'Volver a la lectura' : 'Volver') + '</a></p>');
 }
 
-function navBar(base) {
+function navBar(base, tag) {
   return '<table class="rb"><tr><td class="ar"><a id="bp" class="dis">&lsaquo;</a></td>' +
-    '<td class="mid"><a href="#/">Inicio</a>·<a href="' + base + '?indice=1">Índice</a>·<a href="#/ajustes">Ajustes</a>· <span id="pos"></span></td>' +
+    '<td class="mid"><a href="#/">Inicio</a>·<a href="' + base + '?indice=1">Índice</a>·<a href="#/ajustes">Ajustes</a>· <span id="pos"></span> <b>' + tag + '</b></td>' +
     '<td class="ar"><a id="bn" class="dis">&rsaquo;</a></td></tr></table>';
 }
 
@@ -550,7 +560,7 @@ async function article(lang, title, q, stale) {
     sec = art.pages[idx - 1].section !== pg.section ? '<h2>' + name + '</h2>' : '<p class="pg"><i>' + name + ' (cont.)</i></p>';
   }
   render('<div id="vp"><div id="cols">' + head + sec + content + '<span id="end"></span></div></div>' +
-         '<div id="bot">' + navBar(base) + '</div>', true);
+         '<div id="bot">' + navBar(base, langTag(lang, tr)) + '</div>', true);
   var s = q.s === 'fin' ? 1e9 : (parseInt(q.s || '0', 10) || 0);
   startPager({here: base + '?p=' + idx, title: shown, want: s,
               prev: idx > 0 ? base + '?p=' + (idx - 1) : '', next: idx < total - 1 ? base + '?p=' + (idx + 1) : ''});
