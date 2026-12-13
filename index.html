@@ -64,7 +64,7 @@ var PAGE_CHARS = 15000;   // texto por «parte»; luego el navegador la reparte 
 var GT_URL = 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={src}&tl=es';
 var GT_BATCH = 1600;      // caracteres de texto por petición a Google (GET); van 4 en paralelo
 var MT_URL = 'https://cxserver.wikimedia.org/v2/translate/{src}/es/MinT';   // traductor de reserva
-var TR_VER = 'g1';        // versión del traductor en la caché: al cambiarla se ignoran las traducciones viejas
+var TR_VER = 'g2';        // versión del traductor en la caché: al cambiarla se ignoran las traducciones viejas
 // nombres de sección que los traductores aciertan mal fuera de contexto (p. ej. «Background»→«Fondo»);
 // se corrigen a mano. Solo inglés, que es lo que usa el lector para traducir.
 var SEC_GLOSSARY = {
@@ -310,12 +310,12 @@ function buildPages(art, rawHtml, lang, images) {
 }
 
 // ------------------------------------------------------------------ traducción al español
-// Traductor principal: Google (endpoint clients5/dict-chrome-ex, que permite CORS). Admite varios
-// textos por petición (un «q» por bloque) y devuelve uno por cada uno, así que se conservan los
-// enlaces y cursivas: solo se sustituye el texto. Si Google falla, se reintenta con MinT (Wikimedia).
-// Cada bloque va como texto plano, por eso en los párrafos traducidos no quedan enlaces.
-async function gBatch(src, texts) {
-  var url = GT_URL.replace('{src}', src);
+// Traductor principal: Google (endpoint clients5/dict-chrome-ex, que permite CORS y no necesita clave).
+// Admite varios textos por petición (un «q» por bloque). Los párrafos van como HTML con sus enlaces
+// (format=html) y Google los devuelve en su sitio, como hace Chrome. Si Google falla tres veces, MinT
+// (Wikimedia), en texto plano: ese trozo queda traducido pero sin enlaces.
+async function gBatch(src, texts, asHtml) {
+  var url = GT_URL.replace('{src}', src) + (asHtml ? '&format=html' : '');
   texts.forEach(function (t) { url += '&q=' + enc(t); });
   var r = await fetch(url);
   if (!r.ok) throw new Error('Google respondió ' + r.status);
@@ -325,7 +325,7 @@ async function gBatch(src, texts) {
   return out;
 }
 
-async function mBatch(src, texts) {  // reserva: MinT de Wikimedia
+async function mBatch(src, texts) {  // reserva: MinT de Wikimedia (texto plano)
   var body = new URLSearchParams();
   body.set('html', '<div>' + texts.map(function (t) { return '<p>' + esc(t) + '</p>'; }).join('') + '</div>');
   var r = await fetch(MT_URL.replace('{src}', src), {method: 'POST', body: body});
@@ -337,8 +337,12 @@ async function mBatch(src, texts) {  // reserva: MinT de Wikimedia
   return out;
 }
 
-// traduce textos en lotes, 4 a la vez; Google y, si falla, MinT; lo que falle se queda en el original
-async function mt(src, texts) {
+function plain(h) { return new DOMParser().parseFromString(h, 'text/html').body.textContent; }
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+// traduce textos en lotes, 4 a la vez; Google (3 intentos con pausas, porque limita si se le pide mucho
+// seguido) y luego MinT; lo que falle se queda en el original. Con asHtml los textos llevan enlaces.
+async function mt(src, texts, asHtml) {
   var batches = [], cur = [], size = 0;
   texts.forEach(function (t, i) {
     // un bloque muy largo va solo; si no, se agrupan hasta GT_BATCH caracteres por petición
@@ -350,9 +354,17 @@ async function mt(src, texts) {
   async function worker() {
     while (next < batches.length) {
       var b = batches[next++], ok = false, ts = b.map(function (i) { return texts[i]; });
-      for (var attempt = 0; attempt < 3 && !ok; attempt++) {
+      for (var attempt = 0; attempt < 4 && !ok; attempt++) {
         try {
-          var res = await (attempt < 2 ? gBatch : mBatch)(src, ts);  // 2 intentos Google, luego MinT
+          var res;
+          if (attempt < 3) {
+            if (attempt) await sleep(1000 * attempt);
+            res = await gBatch(src, ts, asHtml);
+          } else if (asHtml) {
+            res = (await mBatch(src, ts.map(plain))).map(esc);   // sin enlaces, pero traducido
+          } else {
+            res = await mBatch(src, ts);
+          }
           b.forEach(function (i, k) { out[i] = res[k]; });
           ok = true;
         } catch (e) { console.log('traducción fallida', e); }
@@ -364,7 +376,43 @@ async function mt(src, texts) {
   return {out: out, failed: failed};
 }
 
+// HTML que se manda a Google: solo texto y enlaces, con el destino cambiado por «#n» (corto y seguro);
+// negritas, cursivas, etc. se quedan en su texto
+function toTrHtml(node, links) {
+  if (node.nodeType === 3) return esc(node.textContent);
+  if (node.nodeType !== 1) return '';
+  if (node.tagName === 'A' && node.getAttribute('href')) {
+    links.push(node.getAttribute('href'));
+    return '<a href="#' + (links.length - 1) + '">' + esc(node.textContent) + '</a>';
+  }
+  return Array.from(node.childNodes).map(function (c) { return toTrHtml(c, links); }).join('');
+}
+
+// Google, en modo HTML, deja un espacio entre el enlace y la puntuación: «Ardenas</a> ,»
+function fixSpaces(t) {
+  return t.replace(/<\/a>\s+(?=[.,;:!?)\]}»”’…])/g, '</a>')
+          .replace(/<\/a>\s+(?=(?:&quot;|"|&#39;|')(?:[.,;:!?)\]}]|\s|$))/g, '</a>')   // comilla de cierre
+          .replace(/([(\[{«“‘¿¡])\s+(?=<a )/g, '$1');
+}
+
+// nodos del texto traducido: solo enlaces con su destino real; cualquier otra etiqueta, fuera
+function fromTrHtml(d, t, links) {
+  var box = d.createElement('div');
+  box.innerHTML = fixSpaces(t);   // documento inerte (DOMParser): no ejecuta ni carga nada
+  Array.from(box.querySelectorAll('*')).forEach(function (el) {
+    var m = el.tagName === 'A' ? /^#(\d+)$/.exec(el.getAttribute('href') || '') : null;
+    if (m && +m[1] < links.length) {
+      Array.from(el.attributes).forEach(function (at) { el.removeAttribute(at.name); });
+      el.setAttribute('href', links[+m[1]]);
+    } else unwrap(el);
+  });
+  var f = d.createDocumentFragment();
+  while (box.firstChild) f.appendChild(box.firstChild);
+  return f;
+}
+
 // traduce el texto de un trozo de HTML conservando su estructura (títulos, listas, tablas, fotos)
+// y los enlaces del texto
 async function translateHtml(src, frag) {
   var d = new DOMParser().parseFromString('<div id="r">' + frag + '</div>', 'text/html');
   var root = d.getElementById('r'), segs = [];
@@ -373,13 +421,15 @@ async function translateHtml(src, frag) {
     var inline = Array.from(el.childNodes).filter(function (c) {
       return c.nodeType === 3 || (c.nodeType === 1 && !NESTED[c.tagName] && !c.querySelector(NESTED_SEL));
     });
-    var text = inline.map(function (c) { return c.textContent; }).join('').replace(/\s+/g, ' ').trim();
-    if (inline.length && /\p{L}{2}/u.test(text)) segs.push([inline, text]);
+    var links = [];
+    var h = inline.map(function (c) { return toTrHtml(c, links); }).join('').replace(/\s+/g, ' ').trim();
+    var text = inline.map(function (c) { return c.textContent; }).join('');
+    if (inline.length && /\p{L}{2}/u.test(text)) segs.push([inline, h, links]);
   });
   if (!segs.length) return {html: frag, failed: 0};
-  var r = await mt(src, segs.map(function (s) { return s[1]; }));
+  var r = await mt(src, segs.map(function (s) { return s[1]; }), true);
   segs.forEach(function (s, i) {
-    s[0][0].parentNode.insertBefore(d.createTextNode(r.out[i]), s[0][0]);
+    s[0][0].parentNode.insertBefore(fromTrHtml(d, r.out[i], s[2]), s[0][0]);
     s[0].forEach(function (c) { if (c.parentNode) c.parentNode.removeChild(c); });
   });
   return {html: root.innerHTML, failed: r.failed};
