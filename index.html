@@ -61,8 +61,25 @@ var LANGS = {es: 'Español', en: 'English', fr: 'Français', it: 'Italiano', de:
 var LANG_ES = {en: 'inglés', fr: 'francés', it: 'italiano', de: 'alemán', pt: 'portugués'};
 var FONT_SIZES = {'1': '100%', '2': '120%', '3': '140%', '4': '170%'};
 var PAGE_CHARS = 15000;   // texto por «parte»; luego el navegador la reparte en pantallas
-var MT_URL = 'https://cxserver.wikimedia.org/v2/translate/{src}/es/MinT';
-var MT_BATCH = 4000;      // caracteres por petición al traductor; van 4 en paralelo
+var GT_URL = 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={src}&tl=es';
+var GT_BATCH = 1600;      // caracteres de texto por petición a Google (GET); van 4 en paralelo
+var MT_URL = 'https://cxserver.wikimedia.org/v2/translate/{src}/es/MinT';   // traductor de reserva
+// nombres de sección que los traductores aciertan mal fuera de contexto (p. ej. «Background»→«Fondo»);
+// se corrigen a mano. Solo inglés, que es lo que usa el lector para traducir.
+var SEC_GLOSSARY = {
+  'background': 'Antecedentes', 'history': 'Historia', 'aftermath': 'Consecuencias', 'legacy': 'Legado',
+  'overview': 'Resumen', 'see also': 'Véase también', 'early life': 'Primeros años', 'etymology': 'Etimología',
+  'description': 'Descripción', 'geography': 'Geografía', 'climate': 'Clima', 'economy': 'Economía',
+  'culture': 'Cultura', 'gallery': 'Galería', 'plot': 'Argumento', 'reception': 'Recepción',
+  'production': 'Producción', 'development': 'Desarrollo', 'characteristics': 'Características',
+  'origins': 'Orígenes', 'causes': 'Causas', 'consequences': 'Consecuencias', 'casualties': 'Bajas',
+  'order of battle': 'Orden de batalla', 'commanders': 'Comandantes', 'biography': 'Biografía',
+  'career': 'Carrera', 'death': 'Muerte', 'name': 'Nombre', 'names and etymology': 'Nombres y etimología',
+  'formation': 'Formación', 'uses': 'Usos', 'types': 'Tipos', 'features': 'Características',
+  'in popular culture': 'En la cultura popular', 'see also and related': 'Véase también'
+};
+// secciones «Véase también» que ahora mostramos como «Artículos relacionados» (enlaces navegables)
+var RELATED_SECTIONS = /^(see also|véase también|voir aussi|voci correlate|siehe auch|ver também)$/i;
 var DROP_SELECTORS = [
   'style', 'link', 'script', 'meta', 'sup.reference', 'span.mw-cite-backlink',
   '.mw-editsection', '.noprint', '.navbox', '.navbox-styles', '.vertical-navbox',
@@ -71,9 +88,9 @@ var DROP_SELECTORS = [
   '.authority-control', '.portalbox', '.portal', '.navigation-not-searchable',
   '.shortdescription', '#coordinates', '.geo-nondefault', '.mw-kartographer-maplink'
 ].join(',');
-// secciones finales que en el Kindle no sirven (listas de enlaces y referencias)
-var DROP_SECTIONS = new RegExp('^(véase también|referencias|notas|notas y referencias|referencias y notas|bibliografía|enlaces externos|fuentes' +
-  '|see also|references|notes|further reading|bibliography|external links|sources|citations' +
+// secciones finales que en el Kindle no sirven (referencias y listas de enlaces externos)
+var DROP_SECTIONS = new RegExp('^(referencias|notas|notas y referencias|referencias y notas|bibliografía|enlaces externos|fuentes' +
+  '|references|notes|further reading|bibliography|external links|sources|citations' +
   '|voir aussi|notes et références|références|bibliographie|liens externes' +
   '|voci correlate|note|bibliografia|collegamenti esterni|altri progetti' +
   '|siehe auch|literatur|weblinks|einzelnachweise|anmerkungen' +
@@ -268,6 +285,15 @@ function buildPages(art, rawHtml, lang, images) {
     var box = doc.createElement('div');
     sec[1].forEach(function (el) { box.appendChild(el); });
     clean(doc, box, lang, images);
+    if (RELATED_SECTIONS.test(name)) {   // «Véase también»: lista navegable de artículos, no texto corrido
+      var seen = {}, rel = [];
+      box.querySelectorAll('a[href^="#/a/"]').forEach(function (a) {
+        var href = a.getAttribute('href'), label = a.textContent.replace(/\s+/g, ' ').trim();
+        if (label && !seen[href] && rel.length < 60) { seen[href] = 1; rel.push({label: label, href: href}); }
+      });
+      if (rel.length) { art.sections.push([name, art.pages.length]); art.pages.push({section: name, related: rel}); }
+      return;
+    }
     var blocks = Array.from(box.children).filter(function (b) { return b.textContent.trim() || b.querySelector('img'); });
     if (!blocks.length) return;
     art.sections.push([name, art.pages.length]);
@@ -283,9 +309,22 @@ function buildPages(art, rawHtml, lang, images) {
 }
 
 // ------------------------------------------------------------------ traducción al español
-// MinT (traductor libre de Wikimedia). Cada bloque va como texto plano: con enlaces y cursivas dentro,
-// MinT descoloca palabras («el añoM propio inglés»), así que en los párrafos traducidos no quedan enlaces.
-async function mtBatch(src, texts) {
+// Traductor principal: Google (endpoint clients5/dict-chrome-ex, que permite CORS). Admite varios
+// textos por petición (un «q» por bloque) y devuelve uno por cada uno, así que se conservan los
+// enlaces y cursivas: solo se sustituye el texto. Si Google falla, se reintenta con MinT (Wikimedia).
+// Cada bloque va como texto plano, por eso en los párrafos traducidos no quedan enlaces.
+async function gBatch(src, texts) {
+  var url = GT_URL.replace('{src}', src);
+  texts.forEach(function (t) { url += '&q=' + enc(t); });
+  var r = await fetch(url);
+  if (!r.ok) throw new Error('Google respondió ' + r.status);
+  var j = await r.json();  // ["t1","t2",…]  (o, en algún caso, [["t1"],…])
+  var out = (Array.isArray(j) ? j : []).map(function (x) { return Array.isArray(x) ? x[0] : x; });
+  if (out.length !== texts.length) throw new Error('Google devolvió ' + out.length + ' de ' + texts.length);
+  return out;
+}
+
+async function mBatch(src, texts) {  // reserva: MinT de Wikimedia
   var body = new URLSearchParams();
   body.set('html', '<div>' + texts.map(function (t) { return '<p>' + esc(t) + '</p>'; }).join('') + '</div>');
   var r = await fetch(MT_URL.replace('{src}', src), {method: 'POST', body: body});
@@ -297,21 +336,22 @@ async function mtBatch(src, texts) {
   return out;
 }
 
-// traduce textos en lotes, 4 a la vez; lo que falle dos veces se queda en el original
+// traduce textos en lotes, 4 a la vez; Google y, si falla, MinT; lo que falle se queda en el original
 async function mt(src, texts) {
   var batches = [], cur = [], size = 0;
   texts.forEach(function (t, i) {
-    if (cur.length && size + t.length > MT_BATCH) { batches.push(cur); cur = []; size = 0; }
+    // un bloque muy largo va solo; si no, se agrupan hasta GT_BATCH caracteres por petición
+    if (cur.length && size + t.length > GT_BATCH) { batches.push(cur); cur = []; size = 0; }
     cur.push(i); size += t.length;
   });
   if (cur.length) batches.push(cur);
   var out = texts.slice(), failed = 0, next = 0;
   async function worker() {
     while (next < batches.length) {
-      var b = batches[next++], ok = false;
-      for (var attempt = 0; attempt < 2 && !ok; attempt++) {
+      var b = batches[next++], ok = false, ts = b.map(function (i) { return texts[i]; });
+      for (var attempt = 0; attempt < 3 && !ok; attempt++) {
         try {
-          var res = await mtBatch(src, b.map(function (i) { return texts[i]; }));
+          var res = await (attempt < 2 ? gBatch : mBatch)(src, ts);  // 2 intentos Google, luego MinT
           b.forEach(function (i, k) { out[i] = res[k]; });
           ok = true;
         } catch (e) { console.log('traducción fallida', e); }
@@ -352,7 +392,8 @@ function trNames(art) {
     art.namesProm = hit ? Promise.resolve(hit) : mt(art.lang, names).then(function (r) {
       var m = {};
       if (r.failed) { art.namesProm = null; return m; }
-      names.forEach(function (n, i) { m[n] = r.out[i]; });
+      // i==0 es el título del artículo; el diccionario solo corrige nombres de sección (i>0)
+      names.forEach(function (n, i) { m[n] = (i > 0 && SEC_GLOSSARY[n.toLowerCase()]) || r.out[i]; });
       cachePut(key, m);
       return m;
     });
@@ -362,6 +403,7 @@ function trNames(art) {
 
 // parte idx traducida; se guarda en el Kindle. Si falló algo, la próxima vez se reintenta.
 function trPart(art, idx) {
+  if (art.pages[idx].related) return Promise.resolve({html: '', failed: 0});  // se traduce aparte (etiquetas)
   if (!art.trProm[idx]) {
     var key = art.lang + '|' + art.revid + '|' + art.img + '|' + idx, hit = cacheGet(key);
     art.trProm[idx] = hit ? Promise.resolve(hit) : translateHtml(art.lang, art.pages[idx].html).then(function (r) {
@@ -485,11 +527,17 @@ async function article(lang, title, q, stale) {
   var idx = parseInt(q.p || '0', 10);
   idx = isNaN(idx) ? 0 : Math.max(0, Math.min(idx, total - 1));
   var pg = art.pages[idx], content = pg.html, failed = 0;
-  if (tr) {
+  if (pg.related) {   // «Artículos relacionados»: enlaces navegables; se traducen solo las etiquetas
+    var labels = pg.related.map(function (x) { return x.label; });
+    if (tr) { var rr = await mt(lang, labels); if (stale()) return; labels = rr.out; failed = rr.failed; }
+    content = '<ul>' + pg.related.map(function (x, i) {
+      return '<li><a href="' + x.href + '">' + esc(labels[i]) + '</a></li>';
+    }).join('') + '</ul>';
+  } else if (tr) {
     var r = await trPart(art, idx);
     if (stale()) return;
     content = r.html; failed = r.failed;
-    if (idx + 1 < total) trPart(art, idx + 1);   // la parte siguiente se va traduciendo mientras se lee
+    if (idx + 1 < total && !art.pages[idx + 1].related) trPart(art, idx + 1);   // va traduciendo la siguiente
   }
   var name = esc(T(pg.section)), note = '', head, sec;
   if (tr && idx === 0) note = '<p class="pg"><i>Traducido automáticamente de la Wikipedia en ' + (LANG_ES[lang] || lang) + '.</i></p>';
