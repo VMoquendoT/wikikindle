@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>WikiKindle</title>
+<!--
+  WikiKindle: lector de Wikipedia para el navegador experimental del Kindle, en un solo archivo.
+  No necesita servidor propio: el navegador pide los artículos a la API de Wikipedia, los limpia,
+  los traduce al español con MinT (el traductor libre de Wikimedia) si están en otro idioma y los
+  reparte en pantallas que caben enteras, según el tamaño de letra. Basta alojarlo en cualquier
+  web estática. Ajustes y «seguir leyendo» se guardan en el propio Kindle (localStorage).
+-->
+<style>
+body{font-family:Georgia,"Times New Roman",serif;font-size:120%;line-height:1.45;color:#000;background:#fff;margin:0 3%}
+a{color:#000}
+h1{font-size:1.5em;margin:.5em 0 .2em}
+h2{font-size:1.25em;margin:.6em 0 .4em;border-bottom:2px solid #000}
+h3{font-size:1.1em;margin:1em 0 .3em}
+h4{font-size:1em;margin:.9em 0 .3em;font-style:italic}
+p{margin:0 0 .7em}
+img{max-width:100%;height:auto}
+figure{margin:.8em 0;text-align:center}
+figcaption{font-size:.85em;font-style:italic}
+table{border-collapse:collapse;font-size:.85em;margin:.8em 0;max-width:100%}
+td,th{border:1px solid #000;padding:.2em .4em;vertical-align:top;text-align:left}
+table.infobox{width:100%}
+blockquote{margin:.8em 1.2em;font-style:italic}
+.btn{display:block;border:2px solid #000;padding:.55em .2em;text-decoration:none;font-family:Arial,sans-serif;font-weight:bold;text-align:center;cursor:pointer}
+.dis{display:block;border:2px solid #bbb;color:#999;padding:.55em .2em;font-family:Arial,sans-serif;text-align:center}
+.pg{font-family:Arial,sans-serif;font-size:.9em}
+.top{font-family:Arial,sans-serif;font-size:.9em;margin:.5em 0;border-bottom:1px solid #000;padding-bottom:.4em}
+.top a{margin-right:1em}
+input[type=text]{font-size:1.2em;width:70%;padding:.3em;border:2px solid #000}
+input[type=submit]{font-size:1.1em;padding:.3em .8em;border:2px solid #000;background:#fff;font-weight:bold}
+li{margin-bottom:.35em}
+.res{margin-bottom:.9em}
+.res small{display:block;color:#000}
+.opt a{display:inline-block;border:2px solid #000;padding:.3em .7em;margin:.2em;text-decoration:none}
+.opt b{display:inline-block;border:2px solid #000;background:#000;color:#fff;padding:.3em .7em;margin:.2em}
+.msg{font-family:Arial,sans-serif;margin-top:2em}
+/* lector: la página no se desplaza; el texto se reparte en columnas del tamaño exacto de la pantalla */
+.rd body{overflow:hidden}
+.rd #vp{overflow:hidden;position:relative}
+#cols{position:relative}
+h1,h2,h3,h4{page-break-after:avoid;-webkit-column-break-after:avoid;break-after:avoid}
+img,figure,tr{page-break-inside:avoid;-webkit-column-break-inside:avoid;break-inside:avoid}
+/* barra del lector: una sola línea fina abajo; para pasar página basta tocar el texto */
+.rb{width:100%;border-collapse:collapse;margin:0;border-top:1px solid #000;font-family:Arial,sans-serif;font-size:.8em}
+.rb td{border:0;padding:.2em 0 0;text-align:center;vertical-align:middle}
+.rb td.ar{width:16%}
+.rb .btn,.rb .dis{font-size:1.3em;line-height:1.3;padding:0;border-width:1px}
+.rb .mid a{text-decoration:none;margin:0 .15em}
+</style></head>
+<body>
+<div id="app"><p class="msg">Cargando…</p></div>
+<noscript><p>Este lector necesita JavaScript (Ajustes del navegador del Kindle → activar JavaScript).</p></noscript>
+<script>
+'use strict';
+
+// ------------------------------------------------------------------ configuración
+var LANGS = {es: 'Español', en: 'English', fr: 'Français', it: 'Italiano', de: 'Deutsch', pt: 'Português'};
+var LANG_ES = {en: 'inglés', fr: 'francés', it: 'italiano', de: 'alemán', pt: 'portugués'};
+var FONT_SIZES = {'1': '100%', '2': '120%', '3': '140%', '4': '170%'};
+var PAGE_CHARS = 15000;   // texto por «parte»; luego el navegador la reparte en pantallas
+var MT_URL = 'https://cxserver.wikimedia.org/v2/translate/{src}/es/MinT';
+var MT_BATCH = 4000;      // caracteres por petición al traductor; van 4 en paralelo
+var DROP_SELECTORS = [
+  'style', 'link', 'script', 'meta', 'sup.reference', 'span.mw-cite-backlink',
+  '.mw-editsection', '.noprint', '.navbox', '.navbox-styles', '.vertical-navbox',
+  '.ambox', '.metadata', '.mbox-small', '.sistersitebox', '.mw-empty-elt',
+  '.reflist', '.listaref', 'ol.references', '.references', '.hatnote', '.rellink',
+  '.authority-control', '.portalbox', '.portal', '.navigation-not-searchable',
+  '.shortdescription', '#coordinates', '.geo-nondefault', '.mw-kartographer-maplink'
+].join(',');
+// secciones finales que en el Kindle no sirven (listas de enlaces y referencias)
+var DROP_SECTIONS = new RegExp('^(véase también|referencias|notas|notas y referencias|referencias y notas|bibliografía|enlaces externos|fuentes' +
+  '|see also|references|notes|further reading|bibliography|external links|sources|citations' +
+  '|voir aussi|notes et références|références|bibliographie|liens externes' +
+  '|voci correlate|note|bibliografia|collegamenti esterni|altri progetti' +
+  '|siehe auch|literatur|weblinks|einzelnachweise|anmerkungen' +
+  '|ver também|referências|ligações externas|notas e referências)$', 'i');
+var NON_ARTICLE_NS = /^(Archivo|File|Imagen|Image|Especial|Special|Ayuda|Help|Categoría|Category|Plantilla|Template|Wikipedia|Portal|Anexo|Discusión|Talk|Usuario|User|Módulo|Module|MediaWiki|Wikiproyecto)\s*:/i;
+var WM_IMG = /^https:\/\/(upload|thumb)\.wikimedia\.org\//;
+var KEEP_ATTRS = {href: 1, src: 1, alt: 1, colspan: 1, rowspan: 1, 'data-w': 1, 'data-h': 1};
+var SEG_TAGS = 'p,li,h3,h4,figcaption,td,th,dt,dd,caption,blockquote';
+var NESTED = {UL: 1, OL: 1, DL: 1, TABLE: 1, FIGURE: 1, DIV: 1, P: 1, BLOCKQUOTE: 1, IMG: 1, H3: 1, H4: 1, PRE: 1};
+var NESTED_SEL = 'ul,ol,dl,table,figure,div,p,blockquote,img,h3,h4,pre';
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
+function enc(s) { return encodeURIComponent(s); }
+
+// ------------------------------------------------------------------ ajustes y caché local
+function getLS(k, d) { try { var v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } }
+function setLS(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function prefs() {
+  var p = {lang: getLS('wk_lang', 'es'), fs: getLS('wk_fs', '2'), img: getLS('wk_img', '1'), tr: getLS('wk_tr', '1')};
+  if (!LANGS[p.lang]) p.lang = 'es';
+  return p;
+}
+
+// traducciones guardadas en el Kindle, para no repetirlas al volver a un artículo (máx. 80 trozos)
+function cacheGet(k) { try { var v = localStorage.getItem('wk_c_' + k); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+function cachePut(k, v) {
+  var K = 'wk_c_' + k, ix;
+  for (var attempt = 0; attempt < 3; attempt++) {
+    try {
+      ix = JSON.parse(localStorage.getItem('wk_cidx') || '[]').filter(function (x) { return x !== K; });
+      ix.push(K);
+      while (ix.length > 80) localStorage.removeItem(ix.shift());
+      localStorage.setItem(K, JSON.stringify(v));
+      localStorage.setItem('wk_cidx', JSON.stringify(ix));
+      return;
+    } catch (e) {  // sin sitio: borrar la mitad más antigua y reintentar
+      try {
+        ix = JSON.parse(localStorage.getItem('wk_cidx') || '[]');
+        ix.splice(0, Math.max(1, Math.ceil(ix.length / 2))).forEach(function (x) { localStorage.removeItem(x); });
+        localStorage.setItem('wk_cidx', JSON.stringify(ix));
+      } catch (e2) { return; }
+    }
+  }
+}
+
+// ------------------------------------------------------------------ Wikipedia
+async function api(lang, params) {
+  params.format = 'json'; params.formatversion = '2'; params.origin = '*';
+  var qs = Object.keys(params).map(function (k) { return enc(k) + '=' + enc(params[k]); }).join('&');
+  var r = await fetch('https://' + lang + '.wikipedia.org/w/api.php?' + qs);
+  if (!r.ok) throw new Error('Wikipedia respondió ' + r.status);
+  return r.json();
+}
+
+var artCache = new Map();   // artículos ya preparados en esta sesión (máx. 20)
+
+async function getArticle(lang, title, images) {
+  var key = lang + '|' + images + '|' + title;
+  if (artCache.has(key)) return artCache.get(key);
+  var data = await api(lang, {action: 'parse', page: title, prop: 'text|revid', redirects: '1',
+                              disableeditsection: '1', disabletoc: '1'});
+  if (data.error) return null;
+  var p = data.parse;
+  var art = {title: p.title, lang: lang, revid: p.revid, img: images ? 1 : 0, pages: [], sections: [],
+             trProm: {}, namesProm: null};
+  buildPages(art, p.text, lang, images);
+  artCache.set(key, art);
+  artCache.set(lang + '|' + images + '|' + art.title, art);
+  while (artCache.size > 40) artCache.delete(artCache.keys().next().value);
+  return art;
+}
+
+// ------------------------------------------------------------------ limpieza
+function wikiTarget(href) {
+  var m = /^(?:\.\/|\/wiki\/)([^#?]+)/.exec(href || '');
+  if (!m) return null;
+  var t;
+  try { t = decodeURIComponent(m[1]); } catch (e) { t = m[1]; }
+  t = t.replace(/_/g, ' ');
+  return NON_ARTICLE_NS.test(t) ? null : t;
+}
+
+function unwrap(el) {
+  var p = el.parentNode;
+  while (el.firstChild) p.insertBefore(el.firstChild, el);
+  p.removeChild(el);
+}
+
+function clean(doc, root, lang, images) {
+  root.querySelectorAll(DROP_SELECTORS).forEach(function (el) { el.remove(); });
+  // marcas de mantenimiento («[cita requerida]», «[citation needed]»): enlazan a páginas «Wikipedia:»
+  root.querySelectorAll('sup').forEach(function (sup) {
+    var a = sup.querySelector('a[href]');
+    if (a && /^(?:\.\/|\/wiki\/)(?:Wikipedia|Ayuda|Help):/.test(a.getAttribute('href'))) sup.remove();
+  });
+  // fórmulas: quedarse con el texto alternativo (LaTeX)
+  root.querySelectorAll('.mwe-math-element').forEach(function (el) {
+    var img = el.querySelector('img');
+    var code = doc.createElement('code');
+    code.textContent = (img && img.getAttribute('alt')) || el.textContent.replace(/\s+/g, ' ').trim();
+    el.replaceWith(code);
+  });
+  // imágenes: la versión más grande del srcset (más nítida en tinta electrónica), sin iconos ni banderitas
+  if (!images) root.querySelectorAll('figure, .thumb, .gallery, .mw-gallery-traditional').forEach(function (el) { el.remove(); });
+  root.querySelectorAll('img').forEach(function (img) {
+    var cands = (img.getAttribute('srcset') || '').split(',').map(function (c) { return c.trim(); }).filter(Boolean);
+    var last = cands.length ? cands[cands.length - 1].split(/\s+/) : null;
+    var src = last ? last[0] : (img.getAttribute('src') || '');
+    var wa = img.getAttribute('width') || '', ha = img.getAttribute('height') || '';
+    var w = /^\d+$/.test(wa) ? +wa : 0, h = /^\d+$/.test(ha) ? +ha : 0;
+    if (src.indexOf('//') === 0) src = 'https:' + src;
+    if (!images || (w && w < 40) || !WM_IMG.test(src)) { img.remove(); return; }
+    img.setAttribute('src', src.split('?')[0]);
+    // tamaño de la versión elegida: así se reserva su sitio y las páginas no se mueven al cargar
+    var mult = (last && /^([\d.]+)x$/.test(last[1] || '')) ? parseFloat(last[1]) : 1;
+    if (w && h) { img.setAttribute('data-w', Math.round(w * mult)); img.setAttribute('data-h', Math.round(h * mult)); }
+  });
+  // enlaces a otros artículos: dentro del lector; el resto se quita dejando el texto
+  root.querySelectorAll('a').forEach(function (a) {
+    var t = wikiTarget(a.getAttribute('href'));
+    if (t && !a.classList.contains('new')) a.setAttribute('href', '#/a/' + lang + '/' + enc(t) + '?p=0');
+    else unwrap(a);
+  });
+  root.querySelectorAll('table.infobox').forEach(function (t) { t.setAttribute('data-k', 'infobox'); });
+  root.querySelectorAll('*').forEach(function (el) {
+    var kind = el.getAttribute('data-k');
+    Array.from(el.attributes).forEach(function (at) { if (!KEEP_ATTRS[at.name]) el.removeAttribute(at.name); });
+    if (kind) el.setAttribute('class', kind);
+  });
+}
+
+function headingLevel(el) {
+  if (el.nodeType !== 1) return 0;
+  var t = el.tagName;
+  if (t === 'H2' || t === 'H3' || t === 'H4') return +t[1];
+  if (t === 'DIV' && el.classList.contains('mw-heading')) {
+    var h = el.querySelector('h2,h3,h4,h5,h6');
+    return h ? +h.tagName[1] : 0;
+  }
+  return 0;
+}
+
+// Saca la imagen principal de la ficha (infobox) al principio y deja la ficha al final de la
+// introducción, para que la primera página sea título + foto + texto y no una tabla.
+function liftInfobox(doc, els) {
+  var box = null;
+  for (var i = 0; i < els.length && !box; i++) {
+    var el = els[i];
+    if (el.nodeType !== 1) continue;
+    box = (el.tagName === 'TABLE' && el.classList.contains('infobox')) ? el : el.querySelector('table.infobox');
+  }
+  if (!box) return els;
+  els = els.filter(function (e) { return e !== box; });
+  box.remove();
+  var fig = null, imgs = box.querySelectorAll('img');
+  for (i = 0; i < imgs.length; i++) {
+    var img = imgs[i], wa = img.getAttribute('width') || '';
+    if (/^\d+$/.test(wa) && +wa >= 100) {
+      var cell = img.closest('td,th');
+      fig = doc.createElement('figure');
+      fig.appendChild(img);
+      var cap = cell ? cell.textContent.replace(/\s+/g, ' ').trim() : '';
+      if (cap) { var fc = doc.createElement('figcaption'); fc.textContent = cap; fig.appendChild(fc); }
+      var row = cell ? cell.closest('tr') : null;
+      if (row && !row.querySelector('img')) row.remove();
+      break;
+    }
+  }
+  return (fig ? [fig] : []).concat(els, [box]);
+}
+
+function buildPages(art, rawHtml, lang, images) {
+  var doc = new DOMParser().parseFromString(rawHtml, 'text/html');   // documento inerte: no carga nada
+  var root = doc.querySelector('.mw-parser-output') || doc.body;
+  // 1) dividir en secciones de nivel 2 (antes de limpiar, para reconocer los encabezados)
+  var sections = [['Introducción', []]];
+  Array.from(root.childNodes).forEach(function (el) {
+    var cur = sections[sections.length - 1][1];
+    if (el.nodeType === 3) { if (el.textContent.trim()) cur.push(el); return; }
+    if (el.nodeType !== 1) return;
+    var lvl = headingLevel(el);
+    if (lvl === 2) sections.push([el.textContent.replace(/\s+/g, ' ').trim(), []]);
+    else if (lvl) { var h = doc.createElement(lvl === 3 ? 'h3' : 'h4'); h.textContent = el.textContent.trim(); cur.push(h); }
+    else cur.push(el);
+  });
+  sections[0][1] = liftInfobox(doc, sections[0][1]);
+  // 2) limpiar y trocear cada sección en partes
+  sections.forEach(function (sec) {
+    var name = sec[0];
+    if (DROP_SECTIONS.test(name)) return;
+    var box = doc.createElement('div');
+    sec[1].forEach(function (el) { box.appendChild(el); });
+    clean(doc, box, lang, images);
+    var blocks = Array.from(box.children).filter(function (b) { return b.textContent.trim() || b.querySelector('img'); });
+    if (!blocks.length) return;
+    art.sections.push([name, art.pages.length]);
+    var chunk = [], size = 0;
+    function flush() { art.pages.push({section: name, html: chunk.map(function (b) { return b.outerHTML; }).join('')}); chunk = []; size = 0; }
+    blocks.forEach(function (b) {
+      var n = b.textContent.length;
+      if (chunk.length && size + n > PAGE_CHARS && !/^H[34]$/.test(chunk[chunk.length - 1].tagName)) flush();
+      chunk.push(b); size += n;
+    });
+    if (chunk.length) flush();
+  });
+}
+
+// ------------------------------------------------------------------ traducción al español
+// MinT (traductor libre de Wikimedia). Cada bloque va como texto plano: con enlaces y cursivas dentro,
+// MinT descoloca palabras («el añoM propio inglés»), así que en los párrafos traducidos no quedan enlaces.
+async function mtBatch(src, texts) {
+  var body = new URLSearchParams();
+  body.set('html', '<div>' + texts.map(function (t) { return '<p>' + esc(t) + '</p>'; }).join('') + '</div>');
+  var r = await fetch(MT_URL.replace('{src}', src), {method: 'POST', body: body});
+  if (!r.ok) throw new Error('MinT respondió ' + r.status);
+  var j = await r.json();
+  var out = Array.from(new DOMParser().parseFromString(j.contents, 'text/html').querySelectorAll('p'))
+    .map(function (p) { return p.textContent; });
+  if (out.length !== texts.length) throw new Error('MinT devolvió ' + out.length + ' trozos de ' + texts.length);
+  return out;
+}
+
+// traduce textos en lotes, 4 a la vez; lo que falle dos veces se queda en el original
+async function mt(src, texts) {
+  var batches = [], cur = [], size = 0;
+  texts.forEach(function (t, i) {
+    if (cur.length && size + t.length > MT_BATCH) { batches.push(cur); cur = []; size = 0; }
+    cur.push(i); size += t.length;
+  });
+  if (cur.length) batches.push(cur);
+  var out = texts.slice(), failed = 0, next = 0;
+  async function worker() {
+    while (next < batches.length) {
+      var b = batches[next++], ok = false;
+      for (var attempt = 0; attempt < 2 && !ok; attempt++) {
+        try {
+          var res = await mtBatch(src, b.map(function (i) { return texts[i]; }));
+          b.forEach(function (i, k) { out[i] = res[k]; });
+          ok = true;
+        } catch (e) { console.log('traducción fallida', e); }
+      }
+      if (!ok) failed += b.length;
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return {out: out, failed: failed};
+}
+
+// traduce el texto de un trozo de HTML conservando su estructura (títulos, listas, tablas, fotos)
+async function translateHtml(src, frag) {
+  var d = new DOMParser().parseFromString('<div id="r">' + frag + '</div>', 'text/html');
+  var root = d.getElementById('r'), segs = [];
+  root.querySelectorAll(SEG_TAGS).forEach(function (el) {
+    // el texto propio del bloque; los bloques anidados (listas, tablas…) se traducen aparte
+    var inline = Array.from(el.childNodes).filter(function (c) {
+      return c.nodeType === 3 || (c.nodeType === 1 && !NESTED[c.tagName] && !c.querySelector(NESTED_SEL));
+    });
+    var text = inline.map(function (c) { return c.textContent; }).join('').replace(/\s+/g, ' ').trim();
+    if (inline.length && /\p{L}{2}/u.test(text)) segs.push([inline, text]);
+  });
+  if (!segs.length) return {html: frag, failed: 0};
+  var r = await mt(src, segs.map(function (s) { return s[1]; }));
+  segs.forEach(function (s, i) {
+    s[0][0].parentNode.insertBefore(d.createTextNode(r.out[i]), s[0][0]);
+    s[0].forEach(function (c) { if (c.parentNode) c.parentNode.removeChild(c); });
+  });
+  return {html: root.innerHTML, failed: r.failed};
+}
+
+// título y nombres de sección traducidos (una petición por artículo)
+function trNames(art) {
+  if (!art.namesProm) {
+    var key = art.lang + '|' + art.revid + '|names', hit = cacheGet(key);
+    var names = [art.title].concat(art.sections.map(function (s) { return s[0]; }).filter(function (n) { return n !== 'Introducción'; }));
+    art.namesProm = hit ? Promise.resolve(hit) : mt(art.lang, names).then(function (r) {
+      var m = {};
+      if (r.failed) { art.namesProm = null; return m; }
+      names.forEach(function (n, i) { m[n] = r.out[i]; });
+      cachePut(key, m);
+      return m;
+    });
+  }
+  return art.namesProm;
+}
+
+// parte idx traducida; se guarda en el Kindle. Si falló algo, la próxima vez se reintenta.
+function trPart(art, idx) {
+  if (!art.trProm[idx]) {
+    var key = art.lang + '|' + art.revid + '|' + art.img + '|' + idx, hit = cacheGet(key);
+    art.trProm[idx] = hit ? Promise.resolve(hit) : translateHtml(art.lang, art.pages[idx].html).then(function (r) {
+      if (r.failed) delete art.trProm[idx]; else cachePut(key, r);
+      return r;
+    });
+  }
+  return art.trProm[idx];
+}
+
+// ------------------------------------------------------------------ páginas
+var TOP = '<div class="top"><a href="#/">Inicio</a><a href="#/aleatorio">Artículo aleatorio</a><a href="#/ajustes">Ajustes</a></div>';
+var pager = null, msgTimer = null;
+
+function render(html, reader) {
+  clearTimeout(msgTimer); msgTimer = null;
+  pager = null;
+  document.documentElement.className = reader ? 'rd' : '';
+  document.body.style.fontSize = FONT_SIZES[prefs().fs] || '120%';
+  $('app').innerHTML = (reader ? '' : TOP) + html;
+  if (!reader) window.scrollTo(0, 0);
+  var f = $('sf');
+  if (f) f.onsubmit = function (e) {
+    e.preventDefault();
+    var q = f.q.value.trim();
+    if (q) location.hash = '#/buscar?q=' + enc(q);
+  };
+}
+
+function msg(text) { render('<p class="msg">' + esc(text) + '</p>'); }
+// aviso de espera solo si tarda: así pasar a una parte ya preparada no hace parpadear la tinta
+function later(text) { clearTimeout(msgTimer); msgTimer = setTimeout(function () { msgTimer = null; msg(text); }, 400); }
+
+function searchForm(q) {
+  return '<form id="sf"><input type="text" name="q" value="' + esc(q) + '"> <input type="submit" value="Buscar"></form>';
+}
+
+function home() {
+  var p = prefs(), last = '';
+  var h = getLS('wk_last', ''), t = getLS('wk_last_t', '');
+  if (h && t) last = '<p style="margin-top:1em"><a class="btn" href="' + esc(h) + '">Seguir leyendo: ' + esc(t) + '</a></p>';
+  var note = (p.lang !== 'es' && p.tr === '1') ? '<p class="pg"><i>Los artículos se traducen al español.</i></p>' : '';
+  render('<h1>Wikipedia · ' + LANGS[p.lang] + '</h1>' + note + searchForm('') +
+         '<p style="margin-top:1.5em"><a class="btn" href="#/aleatorio">Artículo aleatorio</a></p>' + last);
+}
+
+async function search(term, stale) {
+  if (!term) { location.replace('#/'); return; }
+  var p = prefs();
+  later('Buscando…');
+  var r = await api(p.lang, {action: 'query', list: 'search', srsearch: term, srlimit: '15', srprop: 'snippet'});
+  if (stale()) return;
+  var hits = (r.query && r.query.search) || [];
+  var items = hits.map(function (h) {
+    var snip = new DOMParser().parseFromString(h.snippet || '', 'text/html').body.textContent;
+    return '<div class="res"><a href="#/a/' + p.lang + '/' + enc(h.title) + '?p=0"><b>' + esc(h.title) + '</b></a><small>' + esc(snip) + '…</small></div>';
+  }).join('');
+  render(searchForm(term) + (items ? '<h2>Resultados</h2>' + items : '<p>Sin resultados.</p>'));
+}
+
+async function random(stale) {
+  var p = prefs();
+  later('Buscando un artículo…');
+  var r = await api(p.lang, {action: 'query', list: 'random', rnnamespace: '0', rnlimit: '1'});
+  if (stale()) return;
+  location.replace('#/a/' + p.lang + '/' + enc(r.query.random[0].title) + '?p=0');
+}
+
+function settings(q) {
+  var valid = {lang: LANGS, fs: FONT_SIZES, img: {'0': 1, '1': 1}, tr: {'0': 1, '1': 1}}, changed = false;
+  Object.keys(valid).forEach(function (k) { if (q[k] && valid[k][q[k]]) { setLS('wk_' + k, q[k]); changed = true; } });
+  if (changed) { location.replace('#/ajustes'); return; }
+  var p = prefs();
+  function opts(key, choices) {
+    return choices.map(function (c) {
+      return p[key] === c[0] ? '<b>' + c[1] + '</b>' : '<a href="#/ajustes?' + key + '=' + c[0] + '">' + c[1] + '</a>';
+    }).join('');
+  }
+  var last = getLS('wk_last', '');
+  render('<h1>Ajustes</h1>' +
+    '<h3>Tamaño de letra</h3><div class="opt">' + opts('fs', [['1', 'A'], ['2', 'A+'], ['3', 'A++'], ['4', 'A+++']]) + '</div>' +
+    '<h3>Imágenes</h3><div class="opt">' + opts('img', [['1', 'Sí'], ['0', 'No (más rápido)']]) + '</div>' +
+    '<h3>Artículos en otros idiomas</h3><div class="opt">' + opts('tr', [['1', 'Traducir al español'], ['0', 'Dejar en el original']]) + '</div>' +
+    '<h3>Idioma de Wikipedia</h3><div class="opt">' + opts('lang', Object.keys(LANGS).map(function (k) { return [k, LANGS[k]]; })) + '</div>' +
+    '<p style="margin-top:1.5em"><a class="btn" href="' + esc(last || '#/') + '">' + (last ? 'Volver a la lectura' : 'Volver') + '</a></p>');
+}
+
+function navBar(base) {
+  return '<table class="rb"><tr><td class="ar"><a id="bp" class="dis">&lsaquo;</a></td>' +
+    '<td class="mid"><a href="#/">Inicio</a>·<a href="' + base + '?indice=1">Índice</a>·<a href="#/ajustes">Ajustes</a>· <span id="pos"></span></td>' +
+    '<td class="ar"><a id="bn" class="dis">&rsaquo;</a></td></tr></table>';
+}
+
+async function article(lang, title, q, stale) {
+  var p = prefs();
+  later('Cargando «' + title + '»…');
+  var art = await getArticle(lang, title, p.img === '1');
+  if (stale()) return;
+  if (!art || !art.pages.length) {
+    render('<h1>' + esc(title) + '</h1><p>No existe ese artículo en Wikipedia (' + lang + ').</p>' + searchForm(title));
+    return;
+  }
+  var base = '#/a/' + lang + '/' + enc(art.title);
+  if (art.title !== title) {  // redirección de Wikipedia: usar el título normalizado
+    location.replace(base + '?' + Object.keys(q).map(function (k) { return enc(k) + '=' + enc(q[k]); }).join('&'));
+    return;
+  }
+  var total = art.pages.length;
+  var tr = p.tr === '1' && lang !== 'es';   // artículo en otro idioma: se lee traducido al español
+  if (tr) later('Traduciendo «' + title + '» al español… (la primera vez tarda unos segundos)');
+  var names = tr ? await trNames(art) : {};
+  if (stale()) return;
+  function T(n) { return names[n] || n; }
+  var shown = T(art.title);
+  document.title = shown;
+  if ('indice' in q) {
+    var lis = art.sections.map(function (s) { return '<li><a href="' + base + '?p=' + s[1] + '">' + esc(T(s[0])) + '</a></li>'; }).join('');
+    render('<h1>' + esc(shown) + '</h1><h2>Índice</h2><ol>' + lis + '</ol>');
+    return;
+  }
+  var idx = parseInt(q.p || '0', 10);
+  idx = isNaN(idx) ? 0 : Math.max(0, Math.min(idx, total - 1));
+  var pg = art.pages[idx], content = pg.html, failed = 0;
+  if (tr) {
+    var r = await trPart(art, idx);
+    if (stale()) return;
+    content = r.html; failed = r.failed;
+    if (idx + 1 < total) trPart(art, idx + 1);   // la parte siguiente se va traduciendo mientras se lee
+  }
+  var name = esc(T(pg.section)), note = '', head, sec;
+  if (tr && idx === 0) note = '<p class="pg"><i>Traducido automáticamente de la Wikipedia en ' + (LANG_ES[lang] || lang) + '.</i></p>';
+  if (failed) note += '<p class="pg"><i>Parte del texto no se pudo traducir y está en el idioma original.</i></p>';
+  if (idx === 0) {
+    head = '<h1>' + esc(shown) + '</h1>' + note;
+    sec = pg.section !== 'Introducción' ? '<h2>' + name + '</h2>' : '';
+  } else {
+    head = note;
+    sec = art.pages[idx - 1].section !== pg.section ? '<h2>' + name + '</h2>' : '<p class="pg"><i>' + name + ' (cont.)</i></p>';
+  }
+  render('<div id="vp"><div id="cols">' + head + sec + content + '<span id="end"></span></div></div>' +
+         '<div id="bot">' + navBar(base) + '</div>', true);
+  var s = q.s === 'fin' ? 1e9 : (parseInt(q.s || '0', 10) || 0);
+  startPager({here: base + '?p=' + idx, title: shown, want: s,
+              prev: idx > 0 ? base + '?p=' + (idx - 1) : '', next: idx < total - 1 ? base + '?p=' + (idx + 1) : ''});
+}
+
+// ------------------------------------------------------------------ paginación en pantallas
+// Mide la pantalla y el texto ya maquetado (con el tamaño de letra elegido) y lo reparte en columnas
+// del ancho exacto de la pantalla, así cada «página» cabe entera. Al pasar de la última pantalla de
+// una parte se abre la siguiente.
+function startPager(o) {
+  var vp = $('vp'), cols = $('cols'), end = $('end'), bot = $('bot'), bp = $('bp'), bn = $('bn'), pos = $('pos');
+  var s = cols.style, GAP = 40;
+  var hasCols = ('columnWidth' in s) || ('webkitColumnWidth' in s);
+  var step = 1, n = 1, cur = 0, want = o.want;
+
+  function css(prop, v) { s[prop] = v; s['webkit' + prop.charAt(0).toUpperCase() + prop.slice(1)] = v; }
+
+  function layout() {
+    if (!document.body.contains(cols)) return;
+    var W = vp.clientWidth, H = window.innerHeight - bot.offsetHeight - 10;
+    if (H < 150) H = 150;
+    vp.style.height = H + 'px';
+    Array.from(cols.getElementsByTagName('img')).forEach(function (img) {
+      var w = +img.getAttribute('data-w'), h = +img.getAttribute('data-h');
+      if (w && h) {
+        var k = Math.min(1, W / w, H * 0.7 / h);
+        img.style.width = Math.floor(w * k) + 'px'; img.style.height = Math.floor(h * k) + 'px';
+      } else img.style.maxHeight = Math.floor(H * 0.7) + 'px';
+    });
+    if (hasCols) {
+      s.width = W + 'px'; s.height = H + 'px';
+      css('columnWidth', W + 'px'); css('columnGap', GAP + 'px'); css('columnFill', 'auto');
+      step = W + GAP;
+      var x = end.getBoundingClientRect().left - cols.getBoundingClientRect().left;
+      n = Math.max(1, Math.floor(x / step + 0.01) + 1);
+    } else {  // sin columnas CSS: avanzar de pantalla en pantalla, repitiendo una línea
+      step = H - 30;
+      n = Math.max(1, Math.ceil((cols.offsetHeight - H) / step) + 1);
+    }
+    go(want === null ? cur : want, true);
+  }
+
+  function go(p, auto) {
+    if (!auto) want = null;
+    cur = Math.max(0, Math.min(p, n - 1));
+    if (hasCols) s.left = (-cur * step) + 'px'; else vp.scrollTop = cur * step;
+    pos.textContent = (cur + 1) + '/' + n;
+    bp.className = (cur > 0 || o.prev) ? 'btn' : 'dis';
+    bn.className = (cur < n - 1 || o.next) ? 'btn' : 'dis';
+    var h = o.here + (cur ? '&s=' + cur : '');
+    history.replaceState(null, '', h);
+    setLS('wk_last', h); setLS('wk_last_t', o.title);
+  }
+
+  function next() { if (cur < n - 1) go(cur + 1); else if (o.next) location.hash = o.next; }
+  function prev() { if (cur > 0) go(cur - 1); else if (o.prev) location.hash = o.prev + '&s=fin'; }
+
+  bn.onclick = function (e) { e.preventDefault(); next(); };
+  bp.onclick = function (e) { e.preventDefault(); prev(); };
+  vp.onclick = function (e) {  // tocar el texto: tercio izquierdo = atrás, resto = adelante (los enlaces funcionan)
+    for (var t = e.target; t && t !== vp; t = t.parentNode) if (t.tagName === 'A') return;
+    e.preventDefault();
+    if (e.clientX < window.innerWidth / 3) prev(); else next();
+  };
+  Array.from(cols.getElementsByTagName('img')).forEach(function (img) { if (!img.getAttribute('data-w')) img.onload = layout; });
+  pager = {layout: layout, next: next, prev: prev};
+  layout();
+}
+
+window.addEventListener('resize', function () { if (pager) pager.layout(); });
+document.addEventListener('keydown', function (e) {
+  if (!pager) return;
+  var k = e.keyCode;
+  if (k === 39 || k === 34 || k === 32) { e.preventDefault(); pager.next(); }
+  if (k === 37 || k === 33) { e.preventDefault(); pager.prev(); }
+});
+
+// ------------------------------------------------------------------ rutas (#/…)
+var seq = 0;
+function parseHash() {
+  var h = location.hash.replace(/^#\/?/, ''), i = h.indexOf('?');
+  var path = i < 0 ? h : h.slice(0, i), qs = i < 0 ? '' : h.slice(i + 1), q = {};
+  qs.split('&').forEach(function (kv) {
+    if (!kv) return;
+    var j = kv.indexOf('=');
+    try { q[decodeURIComponent(j < 0 ? kv : kv.slice(0, j))] = j < 0 ? '' : decodeURIComponent(kv.slice(j + 1).replace(/\+/g, ' ')); } catch (e) {}
+  });
+  return {parts: path.split('/'), q: q};
+}
+
+async function route() {
+  var my = ++seq;
+  function stale() { return my !== seq; }
+  var r = parseHash(), parts = r.parts, q = r.q;
+  document.title = 'WikiKindle';
+  try {
+    if (parts[0] === 'buscar') return await search((q.q || '').trim(), stale);
+    if (parts[0] === 'aleatorio') return await random(stale);
+    if (parts[0] === 'ajustes') return settings(q);
+    if (parts[0] === 'a' && LANGS[parts[1]] && parts.length > 2) {
+      var t;
+      try { t = decodeURIComponent(parts.slice(2).join('/')); } catch (e) { t = parts.slice(2).join('/'); }
+      return await article(parts[1], t, q, stale);
+    }
+    home();
+  } catch (e) {
+    if (stale()) return;
+    render('<h1>No se pudo cargar</h1><p>' + esc(e && e.message ? e.message : e) + '</p>' +
+           '<p>¿Hay conexión a internet?</p><p><a class="btn" id="retry">Reintentar</a></p>');
+    $('retry').onclick = route;
+  }
+}
+
+window.addEventListener('hashchange', route);
+route();
+</script>
+</body></html>
